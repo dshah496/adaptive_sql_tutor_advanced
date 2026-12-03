@@ -1,6 +1,9 @@
 import sqlite3
 import re
 import time
+import hashlib
+import hmac
+import secrets
 from pathlib import Path
 
 import pandas as pd
@@ -129,28 +132,131 @@ POSTTEST = [
 ]
 
 
-def initialize_history():
-    """Create a persistent local log for query attempts."""
+def initialize_auth_and_history():
+    """Create student accounts and a user-scoped query history table."""
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            password_salt TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS attempt_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             exercise_title TEXT, topic TEXT, query_text TEXT,
             outcome TEXT, feedback TEXT, hint_count INTEGER DEFAULT 0
         )""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(attempt_history)")}
+        if "user_id" not in columns:
+            conn.execute("ALTER TABLE attempt_history ADD COLUMN user_id INTEGER")
 
 
-def save_attempt(exercise, query, outcome, feedback, hint_count):
+def hash_password(password, salt=None):
+    """Hash a password with PBKDF2-HMAC-SHA256 and a unique random salt."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 310000)
+    return digest.hex(), salt
+
+
+def create_student_account(full_name, email, password):
+    full_name = full_name.strip()
+    email = email.strip().lower()
+    if len(full_name) < 2:
+        return False, "Please enter your full name."
+    if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        return False, "Please enter a valid email address."
+    if len(password) < 8:
+        return False, "Password must contain at least 8 characters."
+    password_hash, salt = hash_password(password)
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO users (full_name, email, password_hash, password_salt) VALUES (?, ?, ?, ?)",
+                (full_name, email, password_hash, salt),
+            )
+        return True, "Account created successfully. You can now log in."
+    except sqlite3.IntegrityError:
+        return False, "An account with this email already exists. Please log in instead."
+
+
+def authenticate_student(email, password):
+    email = email.strip().lower()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, full_name, password_hash, password_salt FROM users WHERE email = ? COLLATE NOCASE",
+            (email,),
+        ).fetchone()
+    if not row:
+        return None
+    candidate_hash, _ = hash_password(password, row[3])
+    if not hmac.compare_digest(candidate_hash, row[2]):
+        return None
+    return {"id": row[0], "full_name": row[1], "email": email}
+
+
+def save_attempt(user_id, exercise, query, outcome, feedback, hint_count):
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO attempt_history (exercise_title, topic, query_text, outcome, feedback, hint_count) VALUES (?, ?, ?, ?, ?, ?)",
-            (exercise['title'], exercise['topic'], query, outcome, feedback, hint_count)
+            "INSERT INTO attempt_history (user_id, exercise_title, topic, query_text, outcome, feedback, hint_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, exercise['title'], exercise['topic'], query, outcome, feedback, hint_count)
         )
 
 
-def read_history():
+def read_history(user_id):
     with sqlite3.connect(DB_PATH) as conn:
-        return pd.read_sql_query("SELECT created_at AS Time, exercise_title AS Exercise, topic AS Topic, query_text AS Query, outcome AS Outcome, feedback AS Feedback, hint_count AS Hints FROM attempt_history ORDER BY id DESC", conn)
+        return pd.read_sql_query(
+            "SELECT created_at AS Time, exercise_title AS Exercise, topic AS Topic, query_text AS Query, outcome AS Outcome, feedback AS Feedback, hint_count AS Hints FROM attempt_history WHERE user_id = ? ORDER BY id DESC",
+            conn, params=(user_id,)
+        )
+
+
+def show_authentication_page():
+    """Render registration/login before exposing any learning content."""
+    st.title("🎓 Adaptive SQL Tutor")
+    st.subheader("Welcome! Sign in to start learning SQL")
+    st.write("Create a student account or log in to access your learning activities.")
+    login_tab, register_tab = st.tabs(["Student Login", "Create Account"])
+
+    with login_tab:
+        with st.form("student_login_form"):
+            login_email = st.text_input("Email address", key="login_email")
+            login_password = st.text_input("Password", type="password", key="login_password")
+            login_submitted = st.form_submit_button("Log in", type="primary", use_container_width=True)
+        if login_submitted:
+            student = authenticate_student(login_email, login_password)
+            if student:
+                st.session_state.clear()
+                st.session_state.authenticated_user_id = student["id"]
+                st.session_state.authenticated_user_name = student["full_name"]
+                st.session_state.authenticated_user_email = student["email"]
+                initialize_state()
+                st.rerun()
+            else:
+                st.error("Email or password is incorrect. Please try again.")
+
+    with register_tab:
+        with st.form("student_registration_form"):
+            full_name = st.text_input("Full name", key="register_full_name")
+            register_email = st.text_input("Email address", key="register_email")
+            register_password = st.text_input("Create password (at least 8 characters)", type="password", key="register_password")
+            confirm_password = st.text_input("Confirm password", type="password", key="confirm_password")
+            register_submitted = st.form_submit_button("Create student account", type="primary", use_container_width=True)
+        if register_submitted:
+            if register_password != confirm_password:
+                st.error("The passwords do not match.")
+            else:
+                success, message = create_student_account(full_name, register_email, register_password)
+                if success:
+                    st.success(message)
+                    st.info("Select the Student Login tab and sign in with your new account.")
+                else:
+                    st.error(message)
+
+    st.caption("Use a unique password. This is an educational prototype; do not enter sensitive personal information.")
 
 
 def create_database():
@@ -290,7 +396,12 @@ def initialize_state():
 
 
 create_database()
-initialize_history()
+initialize_auth_and_history()
+
+if "authenticated_user_id" not in st.session_state:
+    show_authentication_page()
+    st.stop()
+
 initialize_state()
 
 st.title("🎓 Adaptive SQL Tutor")
@@ -298,6 +409,11 @@ st.write("Practice introductory SQL with a fictional university database. Try a 
 
 with st.sidebar:
     st.header("Your learning session")
+    st.write(f"Signed in as **{st.session_state.authenticated_user_name}**")
+    if st.button("Log out", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
+    st.divider()
     st.write("**Topics:** SELECT · WHERE · JOIN")
     st.progress(len(st.session_state.completed) / len(EXERCISES))
     st.write(f"Exercises completed: **{len(st.session_state.completed)} / {len(EXERCISES)}**")
@@ -496,9 +612,9 @@ elif page == "Advanced Learning Lab":
     st.divider()
     # 2. Persistent query history
     st.subheader("2. SQL query history")
-    history = read_history()
+    history = read_history(st.session_state.authenticated_user_id)
     if history.empty:
-        st.caption("Your submitted practice queries will appear here. History is stored in university.db on this computer.")
+        st.caption("Your submitted practice queries will appear here. Your query history will appear here after you submit practice queries. It is associated with your student account.")
     else:
         st.dataframe(history, hide_index=True, use_container_width=True)
         st.download_button("Download query history (CSV)", history.to_csv(index=False), "sql_query_history.csv", "text/csv")
@@ -652,7 +768,7 @@ else:
                 "Outcome": "SQL error",
                 "Feedback": error
             })
-            save_attempt(exercise, sql_input, "SQL error", error, st.session_state.hints_used.get(exercise_key, 0))
+            save_attempt(st.session_state.authenticated_user_id, exercise, sql_input, "SQL error", error, st.session_state.hints_used.get(exercise_key, 0))
             st.error(error)
             if "no such table" in error.lower() or "no such column" in error.lower():
                 st.caption("Learning tip: Check the Database Guide for the exact table and column names.")
@@ -680,7 +796,7 @@ else:
                     "Outcome": "Correct",
                     "Feedback": "Query output matched the expected result."
                 })
-                save_attempt(exercise, sql_input, "Correct", "Query output matched the expected result.", st.session_state.hints_used.get(exercise_key, 0))
+                save_attempt(st.session_state.authenticated_user_id, exercise, sql_input, "Correct", "Query output matched the expected result.", st.session_state.hints_used.get(exercise_key, 0))
                 st.success("Correct! Your query returns the expected result.")
                 st.write("**Why it works:** " + exercise["explanation"])
                 st.balloons()
@@ -692,7 +808,7 @@ else:
                     "Outcome": "Incorrect result",
                     "Feedback": "Query ran, but its columns or rows did not match the task."
                 })
-                save_attempt(exercise, sql_input, "Incorrect result", "Query ran, but its output did not match the task.", st.session_state.hints_used.get(exercise_key, 0))
+                save_attempt(st.session_state.authenticated_user_id, exercise, sql_input, "Incorrect result", "Query ran, but its output did not match the task.", st.session_state.hints_used.get(exercise_key, 0))
                 st.warning("Your query ran successfully, but its output does not yet match the task.")
                 st.caption(
                     "Learning tip: Compare the requested columns and conditions with your result. "
